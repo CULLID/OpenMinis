@@ -1,0 +1,155 @@
+# OpenMinis — unsigned iOS .ipa (for re-signing in Feather)
+#
+# What it does:
+#   1. Checks out the fork WITH submodules (deps/ish, deps/proot).
+#   2. Builds the native deps in the order from BUILDING.md:
+#      LAME -> FFmpeg -> iSH -> Alpine rootfs -> rclone.
+#      Each step is skipped when its output already exists, and the
+#      outputs are cached between runs, so only the FIRST build
+#      takes 30-60 minutes; rebuilds are fast.
+#   3. Builds the Minis scheme unsigned (CODE_SIGNING_ALLOWED=NO).
+#   4. Packs the .app into an unsigned .ipa and uploads it as an
+#      Actions artifact. Download it, open it in Feather on the
+#      iPhone, Feather re-signs it with the CertDrop certificate.
+#
+# How to use:
+#   - Put this file in the fork at .github/workflows/ios-unsigned.yml
+#   - Actions tab -> "iOS unsigned IPA" -> Run workflow
+#   - When it finishes, download the "Minis-unsigned-ipa" artifact.
+#
+# Budget warning (new free GitHub account):
+#   macOS runners are billed x10. A 30-60 min first build costs
+#   roughly 300-600 of the 2000 free Actions minutes per month.
+#   Do not re-run blindly after a failure: read the failed step's
+#   log first, fix the cause, then re-run. The cache below is what
+#   keeps a second run cheap.
+#
+# Known limitation (from BUILDING.md / entitlements):
+#   The unsigned build keeps the entitlements in the project, but
+#   Feather re-signs with the CertDrop profile, which most likely
+#   does NOT cover HealthKit / HomeKit / iCloud / App Group /
+#   WeatherKit / NFC or the Share / Widget / FileProvider extensions.
+#   Core app (chat, agent, Linux sandbox) should work; those
+#   features may be stripped or fail. Verify on the installed .ipa.
+#
+# Checked against BUILDING.md on 2026-12-10:
+#   project src/ios/Minis.xcodeproj, scheme Minis, iOS 26.2 / Swift 6.0.
+
+name: iOS unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - name: Check out with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Select Xcode 26
+        run: |
+          ls -d /Applications/Xcode*.app
+          XCODE_APP="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)"
+          if [ -n "$XCODE_APP" ]; then
+            echo "Using $XCODE_APP"
+            sudo xcode-select -s "$XCODE_APP"
+          else
+            echo "No Xcode 26 found, keeping default:"
+            xcode-select -p
+          fi
+          sudo xcodebuild -license accept || true
+          xcodebuild -version
+
+      - name: Install Metal Toolchain
+        run: |
+          sudo xcodebuild -downloadComponent MetalToolchain || true
+          xcrun -sdk iphoneos metal --version || echo "WARNING: metal compiler not found, FFmpeg will drop the yadif_videotoolbox filter"
+
+      - name: Install build tools
+        run: |
+          brew install ninja llvm libarchive pkg-config meson || brew upgrade ninja llvm libarchive pkg-config meson
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          if ! go version 2>/dev/null | grep -qE 'go1\.(2[5-9]|[3-9][0-9])'; then
+            echo "Go 1.25+ not found, installing via Homebrew"
+            brew install go
+          fi
+          go version
+          xcodebuild -version
+          meson --version
+          ninja --version
+
+      - name: Cache native dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps/lame-build
+            deps/frameworks
+            deps/libs
+            deps/include
+            deps/resources
+          key: ios-deps-${{ hashFiles('deps/*.sh', 'deps/rclone-mobile/**', '.gitmodules', 'BUILDING.md') }}
+          restore-keys: |
+            ios-deps-
+
+      - name: Copy build-time customization templates
+        run: |
+          cp src/ios/Configs/ProviderCustomization.xcconfig.example \
+             src/ios/Configs/ProviderCustomization.xcconfig
+
+      - name: Build native dependencies (in order)
+        run: |
+          set -e
+          if [ ! -f deps/lame-build/lib/libmp3lame.a ]; then
+            ./deps/build_lame.sh
+          else echo "LAME: cached, skipping"; fi
+          if [ ! -d deps/frameworks/FFmpeg.framework ]; then
+            ./deps/build_ffmpeg.sh
+          else echo "FFmpeg: cached, skipping"; fi
+          if ! ls deps/libs/*.a >/dev/null 2>&1; then
+            ./deps/build_ish.sh
+          else echo "iSH: cached, skipping"; fi
+          if [ ! -f deps/resources/alpine-rootfs.zip ]; then
+            ./deps/prepare_alpine_rootfs.sh
+          else echo "Alpine rootfs: cached, skipping"; fi
+          if [ ! -d deps/frameworks/Rclone.xcframework ]; then
+            ./deps/build_rclone_ios.sh
+          else echo "rclone: cached, skipping"; fi
+          echo "--- native deps present ---"
+          ls deps/frameworks/ || true
+          ls deps/libs/ | head || true
+          ls deps/resources/ || true
+
+      - name: Build unsigned (device, Release)
+        run: |
+          xcodebuild -project src/ios/Minis.xcodeproj -scheme Minis \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= \
+            build
+
+      - name: Package unsigned .ipa
+        run: |
+          set -e
+          APP_PATH="$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name 'Minis.app' -type d | head -1)"
+          echo "App: $APP_PATH"
+          test -n "$APP_PATH"
+          rm -rf Payload Minis-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          ditto -c -k --keepParent Payload Minis-unsigned.ipa
+          ls -lh Minis-unsigned.ipa
+          unzip -l Minis-unsigned.ipa | head -20
+
+      - name: Upload unsigned .ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Minis-unsigned-ipa
+          path: Minis-unsigned.ipa
+          retention-days: 14
