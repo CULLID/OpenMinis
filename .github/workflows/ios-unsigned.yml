@@ -74,8 +74,11 @@ jobs:
 
       - name: Install build tools
         run: |
-          brew install ninja llvm libarchive pkg-config meson || brew upgrade ninja llvm libarchive pkg-config meson
+          brew install ninja llvm lld libarchive pkg-config meson || brew upgrade ninja llvm lld libarchive pkg-config meson
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          ld.lld --version
+          which ld.lld
           if ! go version 2>/dev/null | grep -qE 'go1\.(2[5-9]|[3-9][0-9])'; then
             echo "Go 1.25+ not found, installing via Homebrew"
             brew install go
