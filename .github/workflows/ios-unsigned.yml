@@ -72,6 +72,12 @@ jobs:
           sudo xcodebuild -downloadComponent MetalToolchain || true
           xcrun -sdk iphoneos metal --version || echo "WARNING: metal compiler not found, FFmpeg will drop the yadif_videotoolbox filter"
 
+      - name: Set up Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: false
+
       - name: Install build tools
         run: |
           brew install ninja llvm lld libarchive pkg-config meson || brew upgrade ninja llvm lld libarchive pkg-config meson
@@ -79,10 +85,6 @@ jobs:
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
           ld.lld --version
           which ld.lld
-          if ! go version 2>/dev/null | grep -qE 'go1\.(2[5-9]|[3-9][0-9])'; then
-            echo "Go 1.25+ not found, installing via Homebrew"
-            brew install go
-          fi
           go version
           xcodebuild -version
           meson --version
@@ -107,6 +109,8 @@ jobs:
              src/ios/Configs/ProviderCustomization.xcconfig
 
       - name: Build native dependencies (in order)
+        env:
+          GOEXPERIMENT: jsonv2
         run: |
           set -e
           if [ ! -f deps/lame-build/lib/libmp3lame.a ]; then
